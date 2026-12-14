@@ -16,9 +16,17 @@ import { CONFIG, STATE } from './config.js';
 import { particleSystem } from './particle.js';
 import { setStatus, setDebug } from './ui.js';
 
-const WASM_PATH = new URL('../vendor/mediapipe/wasm', import.meta.url).href;
-const MODEL_PATH =
-    new URL('../vendor/mediapipe/hand_landmarker.task', import.meta.url).href;
+// 依赖来源：优先国内镜像（快），失败再依次回退本地 vendor / 官方 CDN
+const WASM_SOURCES = [
+    'https://registry.npmmirror.com/@mediapipe/tasks-vision/0.10.3/files/wasm',
+    new URL('../vendor/mediapipe/wasm', import.meta.url).href,
+    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm',
+];
+const MODEL_SOURCES = [
+    'https://ghfast.top/https://raw.githubusercontent.com/kkki-arch/kkki/main/vendor/mediapipe/hand_landmarker.task',
+    'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+    new URL('../vendor/mediapipe/hand_landmarker.task', import.meta.url).href,
+];
 
 const MODE_LABEL = {
     TREE: '握拳 · 聚成树',
@@ -62,10 +70,59 @@ function withTimeout(promise, ms, label) {
     ]);
 }
 
+let modelBufferPromise = null;
+
+function fetchModelBuffer() {
+    if (modelBufferPromise) return modelBufferPromise;
+    modelBufferPromise = (async () => {
+        for (const url of MODEL_SOURCES) {
+            try {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 45000);
+                const t0 = performance.now();
+                const res = await fetch(url, { signal: ctrl.signal });
+                clearTimeout(timer);
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const buf = new Uint8Array(await res.arrayBuffer());
+                if (buf.byteLength < 1000000) throw new Error('文件过小 ' + buf.byteLength);
+                console.info(
+                    `[tree] 手势模型已下载：${url}（${(buf.byteLength / 1048576).toFixed(1)}MB，` +
+                        `${((performance.now() - t0) / 1000).toFixed(1)}s）`
+                );
+                return buf;
+            } catch (err) {
+                console.warn('[tree] 模型源失败：' + url, err);
+            }
+        }
+        throw new Error('所有手势模型源都失败');
+    })();
+    return modelBufferPromise;
+}
+
+async function resolveVision() {
+    let lastErr = null;
+    for (const path of WASM_SOURCES) {
+        try {
+            const vision = await Promise.race([
+                FilesetResolver.forVisionTasks(path),
+                new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error('WASM 超时：' + path)), 30000)
+                ),
+            ]);
+            console.info('[tree] WASM 已加载：' + path);
+            return vision;
+        } catch (err) {
+            lastErr = err;
+            console.warn('[tree] WASM 源失败：' + path, err);
+        }
+    }
+    throw lastErr || new Error('WASM 加载失败');
+}
+
 async function createLandmarker(delegate) {
-    const vision = await FilesetResolver.forVisionTasks(WASM_PATH);
+    const [vision, modelBuffer] = await Promise.all([resolveVision(), fetchModelBuffer()]);
     return HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: MODEL_PATH, delegate },
+        baseOptions: { modelAssetBuffer: modelBuffer, delegate },
         runningMode: 'VIDEO',
         numHands: 1,
     });
@@ -83,8 +140,8 @@ export async function initGestures() {
     // 想强制 CPU 可加 ?delegate=cpu。
     const preferCpu = new URLSearchParams(location.search).get('delegate') === 'cpu';
     const delegates = preferCpu
-        ? [['CPU', 30000], ['GPU', 12000]]
-        : [['GPU', 12000], ['CPU', 30000]];
+        ? [['CPU', 45000], ['GPU', 20000]]
+        : [['GPU', 20000], ['CPU', 45000]];
 
     let lastError = null;
     for (const [delegate, timeoutMs] of delegates) {
